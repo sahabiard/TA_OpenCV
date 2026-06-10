@@ -19,6 +19,11 @@ class Settings(BaseSettings):
 
     # === Detection ===
     detection_threshold: float = 0.18
+    detection_hysteresis_margin: float = 0.04
+    ratio_ema_alpha: float = 0.30
+    preprocess_threshold_mode: str = "adaptive"  # adaptive / otsu / manual
+    preprocess_use_clahe: bool = True
+    preprocess_manual_threshold: int = 150
     frame_width: int = 1280
     frame_height: int = 720
     detect_interval_ms: int = 200

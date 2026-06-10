@@ -55,6 +55,8 @@ class DetectionLoop:
         self._latest_overlay: Optional[np.ndarray] = None
         self._overlay_lock = threading.Lock()
         self._fps: float = 0.0
+        self._ratio_ema: Dict[int, float] = {}
+        self._stable_status: Dict[int, str] = {}
 
     # -----------------------------
     # Lifecycle
@@ -98,6 +100,38 @@ class DetectionLoop:
     def force_reload_slots(self) -> None:
         self._cache_loaded_at = 0.0
 
+    def _smooth_ratio(self, slot_id: int, ratio: float) -> float:
+        """Haluskan ratio memakai EMA agar noise frame-to-frame lebih stabil."""
+        alpha = min(1.0, max(0.0, settings.ratio_ema_alpha))
+        previous = self._ratio_ema.get(slot_id)
+        smoothed = ratio if previous is None else (alpha * ratio) + ((1.0 - alpha) * previous)
+        self._ratio_ema[slot_id] = smoothed
+        return smoothed
+
+    def _apply_hysteresis(self, slot_id: int, ratio: float) -> DetectionResult:
+        """
+        Tentukan status dengan hysteresis.
+
+        FREE -> FULL hanya bila ratio melewati threshold atas.
+        FULL -> FREE hanya bila ratio turun melewati threshold bawah.
+        Ini mencegah status berkedip saat ratio berada dekat threshold utama.
+        """
+        threshold = settings.detection_threshold
+        margin = max(0.0, settings.detection_hysteresis_margin)
+        free_threshold = max(0.0, threshold - margin)
+        full_threshold = min(1.0, threshold + margin)
+
+        previous = self._stable_status.get(slot_id)
+        if previous == "FULL":
+            status = "FREE" if ratio <= free_threshold else "FULL"
+        elif previous == "FREE":
+            status = "FULL" if ratio >= full_threshold else "FREE"
+        else:
+            status = "FREE" if ratio < threshold else "FULL"
+
+        self._stable_status[slot_id] = status
+        return DetectionResult(status=status, ratio=float(ratio))
+
     # -----------------------------
     # Loop body
     # -----------------------------
@@ -137,14 +171,21 @@ class DetectionLoop:
                 self._latest_overlay = frame  # tampilkan saja apa adanya
             return
 
-        processed = preprocess(frame)
+        processed = preprocess(
+            frame,
+            threshold_value=settings.preprocess_manual_threshold,
+            threshold_mode=settings.preprocess_threshold_mode,
+            use_clahe=settings.preprocess_use_clahe,
+        )
 
         results: Dict[int, DetectionResult] = {}
         for entry in self._slots_cache:
             try:
-                results[entry.id] = detect_slot(
+                raw = detect_slot(
                     processed, entry.polygon, threshold=settings.detection_threshold
                 )
+                smoothed_ratio = self._smooth_ratio(entry.id, raw.ratio)
+                results[entry.id] = self._apply_hysteresis(entry.id, smoothed_ratio)
             except Exception as e:  # pragma: no cover
                 log.warning("detect_slot error slot=%s: %s", entry.code, e)
 
